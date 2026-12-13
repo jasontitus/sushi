@@ -43,6 +43,11 @@ capped() {
     used=$(jq -r '.usage.completion_tokens_details.reasoning_tokens // -1' "$WORK/reply.json")
     has "$label: the cap is armed" "$SEG" "reasoning budget $cap: enforced in-stream"
     if grep -qF "[think-bound] reasoning budget $cap reached" <<< "$SEG"; then
+        # DeepSeek opens the thought in the prompt. The trigger must be the same for
+        # serial and speculative decode, before any forced prompt or separator.
+        if [ "$ARCH" = deepseek_v41 ]; then
+            has "$label: budget trigger excludes forced tokens" "$SEG" "[think-bound] reasoning budget $cap reached at $cap generated tokens;"
+        fi
         check "$label: the thought closed at the cap ($used reasoning tokens)" "$((used >= 0 && used <= cap + CLOSE_SLACK))" 1
     else
         echo "  note $label: the model stopped thinking at $used tokens, before the cap of $cap"
