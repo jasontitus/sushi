@@ -5100,3 +5100,67 @@ comptime {
     if (wide.visits != 1 or wide.total_slots != 4 or wide.unique_experts != 2 or wide.hits[1] != 2)
         @compileError("count valid experts above 383 and reject invalid visits atomically");
 }
+
+// Exact greedy replay. Only the frozen boundary is retained. Always rebuild the
+// adapted window and run the actual attention, experts and output head.
+pub const Boundary = struct {
+    x: A,
+    pre: A,
+    picks: A,
+    ratio: u8,
+    floor: ?usize,
+    pos: usize,
+    len: usize,
+    pub fn deinit(self: Boundary) void {
+        for ([_]A{ self.x, self.pre, self.picks }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+    }
+};
+
+pub fn recordBoundary(m: *Model, ids: []const u32, frame: *Boundary) !A {
+    const st = try ensureState(m);
+    var p = try beginPass(m, st, ids, st.n, SPAN);
+    defer p.deinit(m.gpa);
+    planCed(m, &p, .last);
+    try prefetchEngram(m, &p);
+    try runLayers(m, &p, 0, 39);
+    _ = try settleLast(m, &p);
+    if (p.sh.topk.len != 1 or p.sh.topk[0].ctx == null or p.img.ctx != null) return error.UnsupportedBoundary;
+    // The next forward can reuse the same Cooler storage. Keep independently owned copies.
+    frame.* = .{ .x = none, .pre = none, .picks = none, .ratio = p.sh.topk_ratio[0], .floor = p.sh.floor, .pos = p.p0, .len = p.ids.len };
+    errdefer frame.deinit();
+    frame.x = try store_mod.copyOf(p.x, m.s) orelse return error.UnsupportedBoundary;
+    frame.pre = try store_mod.copyOf(p.cpre, m.s) orelse return error.UnsupportedBoundary;
+    frame.picks = try store_mod.copyOf(p.sh.topk[0], m.s) orelse return error.UnsupportedBoundary;
+    try passLayer(m, &p, 39);
+    return finishPass(m, &p, .last);
+}
+
+pub fn copyFrozenRows(rows: store_mod.Rows) store_mod.Rows {
+    var out = rows;
+    out.buf.array = w_mod.handle(rows.buf.array);
+    out.sbuf.array = w_mod.handle(rows.sbuf.array);
+    return out;
+}
+
+pub fn replayBoundary(m: *Model, ids: []const u32, f: Boundary) !A {
+    const st = try ensureState(m);
+    if (st.n + ids.len != f.pos + f.len or ids.len < f.len or st.layers[20].comp.?.used < f.pos + f.len)
+        return error.InvalidReplayPosition;
+    var p: Pass = .{ .st = st, .ids = ids[ids.len - f.len ..], .p0 = f.pos, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    defer p.deinit(m.gpa);
+    p.x = w_mod.handle(f.x);
+    p.cpre = w_mod.handle(f.pre);
+    p.sh.topk[0] = w_mod.handle(f.picks);
+    p.sh.topk_ratio[0] = f.ratio;
+    p.sh.floor = f.floor;
+    try passLayer(m, &p, 39);
+    return finishPass(m, &p, .last);
+}
+
+pub fn attachReplayAdapter(m: *Model, ad: *const lora_mod.Adapter, dst: *[1]w_mod.LayerLora) !void {
+    var bytes: u64 = 0;
+    try bindLoopAdapter(m, m.s, ad, 39, dst, .sushi, true, &bytes);
+    m.layers[39].lora = &dst[0];
+}

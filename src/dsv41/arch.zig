@@ -771,6 +771,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .serve_leave_vision = flags.serve.leaveVision,
     .serve_load_lines = flags.serve.loadLines,
     .load_weights = load.weights,
+    .load_prepare = @import("dsv41_replay.zig").prepare,
     .load_follow_until_warm_done = load.followUntilWarmDone,
     .load_refusals = .{
         .ssd_budget_below_vision = load.refusals.SsdBudgetBelowVision,

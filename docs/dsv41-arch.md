@@ -1630,6 +1630,47 @@ DeepSeek-V4.1 supports Cooler-native recurrent-depth looped reasoning (`--loop [
 
 The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the linear-input fake-quant arm.
 
+
+## Local verified replay of final-layer adapters
+
+An experimental evaluation process can cache the inputs to layer 39 when only the last layer changes.
+Start one dedicated process per model with a **trusted local caller**. Input lines can name local adapter directories.
+Keep the process on loopback, close stdin to exit, and keep model data and logs private. This diagnostic takes over
+during model load. No HTTP request can select a file or start a replay.
+
+```sh
+SUSHI_DSV41_REPLAY_STDIN=1 zig-out/bin/sushi --serve --host 127.0.0.1 --port 18783 \
+  --model "$PACK" --no-vision --no-mtp --no-loop --no-update-check --prefix-cache-disk off \
+  --ctx-size 3072 --max-concurrent 1 --memory-budget-gb 24
+```
+
+Use a streamed DeepSeek 1017 STQ pack with 40 layers, CED split 20, unmodified expert routing and no KV offload.
+Wait for `{"ready":true}` on stdout. Write one JSON object per line and read one reply per line.
+For example, start with `{"mode":"record","prompt":[0,128803,21750,128804,128822],"limit":8}`.
+For an adapter request, include both `adapter` (directory) and `sha256` (lowercase hex SHA-256 of
+`adapter.safetensors`). A supported adapter targets layer 39 alone. Omit both for the base model. Verify that
+the adapter belongs to the exact base pack before launching. The default slot is zero.
+
+* `record` replaces a slot. The process records the input to the last layer for each prediction, including EOS,
+  and snapshots the frozen part of the model every 32 steps.
+* `verify` requires the same prompt in that slot. Each prediction reruns the final layer, head and greedy choice
+  with reserved-token masking. A changed prediction is kept. The process restores the nearest frozen checkpoint
+  and combines it with the current adapter's window, checking any intervening predictions before resuming full
+  decoding. Running out of proposals also invokes this fallback.
+* `fresh` runs full greedy generation from the same prompt with no reusable prediction state. Compare its `ids`
+  and `stop` with the corresponding verified reply. The other reply fields include `accepted` (matching prefix),
+  `fallback`, `rebuilt` (intervening steps) and `ns` (request runtime).
+
+Use 2 to 2048 prompt IDs and 1 to 1536 output tokens with a combined limit of 3072. The bank holds eight slots
+and at most 3072 recorded predictions across them. Requests under 32768 bytes fit the line buffer.
+A malformed request or unsupported configuration terminates the process. Extra snapshot and activation storage
+scales with the length of the bank and is outside the normal serving estimate. Keep RAM headroom.
+A loop adapter or a change in earlier layers invalidates these boundaries. Never use this path for recurrent T=6.
+
+For a local correctness check with a trusted checkpoint, run `python3 tests/dsv41/test_replay.py --pack "$PACK"
+--adapter "$ADAPTER"` on an idle GPU. It exercises stock and adapted outputs, two slots, extending a short
+recording, repeated verification, and fresh generation after detaching the adapter.
+
 ## Lessons
 
 - A resident-weight scan by `*.safetensors` swept the fixture files in the same directory: a duplicate tensor name

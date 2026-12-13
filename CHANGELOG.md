@@ -4,6 +4,10 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## Unreleased
+
+- [DeepSeek verified replay](docs/dsv41-arch.md#local-verified-replay-of-final-layer-adapters) lets a local evaluation client reuse frozen states for layer-39 LoRA changes.
+
 ## v1.10.0-dev1 — Experimental SSD KV Offload, Packed Prefill, 64-Row Concurrency & M5 Ultra NAX (2026-12-13)
 
 ### Features & Architecture
