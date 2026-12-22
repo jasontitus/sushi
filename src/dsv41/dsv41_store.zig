@@ -535,6 +535,15 @@ pub const SpecUndo = struct {
     }
 };
 
+pub const think_start_id: u32 = 128821;
+pub const think_end_id: u32 = 128822;
+pub const max_think_events: usize = 64;
+
+pub const ThinkEvent = struct {
+    pos: u32 = 0,
+    open: bool = false,
+};
+
 pub const State = struct {
     ablation: ?@import("../ablation.zig").Active = null,
     gpa: std.mem.Allocator,
@@ -546,6 +555,9 @@ pub const State = struct {
     owner: usize = 0,
     n: usize = 0,
     reach: usize = 0,
+    /// Rollback-safe stack of `<think>` (128821) and `</think>` (128822) token transitions for live `<think>` Phase-Gating.
+    think_events: [max_think_events]ThinkEvent = @splat(.{}),
+    think_events_len: u8 = 0,
     layers: []LState,
     /// Heap-allocated extra window rings for looped passes (q >= 1); empty when loop is off (0 extra allocs).
     extra_rings: []LState = &.{},
@@ -682,6 +694,50 @@ pub const State = struct {
         if (self.restore_extra_counts.len != 0) @memset(self.restore_extra_counts, .{ 0, 0 });
     }
 
+    pub fn resetThink(self: *State) void {
+        self.think_events_len = 0;
+    }
+
+    pub fn truncateThink(self: *State, pos: usize) void {
+        if (plan_api.session.mode == .dry) return;
+        while (self.think_events_len > 0) {
+            const last = self.think_events[self.think_events_len - 1];
+            if (@as(usize, last.pos) < pos) break;
+            self.think_events_len -= 1;
+        }
+    }
+
+    pub fn inThink(self: *const State) bool {
+        return if (self.think_events_len > 0) self.think_events[self.think_events_len - 1].open else false;
+    }
+
+    pub fn inThinkAt(self: *const State, pos: usize) bool {
+        var idx: usize = self.think_events_len;
+        while (idx > 0) {
+            idx -= 1;
+            const ev = self.think_events[idx];
+            if (@as(usize, ev.pos) < pos) return ev.open;
+        }
+        return false;
+    }
+
+    /// Updates `<think>` / `</think>` transitions for token slice `ids` starting at `p0`, rolling back any events `>= p0`.
+    pub fn updateThinkSpan(self: *State, p0: usize, ids: []const u32) void {
+        if (plan_api.session.mode == .dry) return;
+        self.truncateThink(p0);
+        for (ids, 0..) |tok, i| {
+            if (tok != think_start_id and tok != think_end_id) continue;
+            const open = (tok == think_start_id);
+            const at: u32 = @intCast(@min(p0 + i, std.math.maxInt(u32)));
+            if (self.think_events_len >= max_think_events) {
+                std.mem.copyForwards(ThinkEvent, self.think_events[0 .. max_think_events - 1], self.think_events[1..max_think_events]);
+                self.think_events_len = @intCast(max_think_events - 1);
+            }
+            self.think_events[self.think_events_len] = .{ .pos = at, .open = open };
+            self.think_events_len += 1;
+        }
+    }
+
     /// Resets per-request state fields in place (backbone layers and `extra_rings`), keeping buffer allocations.
     pub fn reset(self: *State) void {
         if (self.offload_slot) |slot| if (self.offload_rt) |rt| {
@@ -695,6 +751,7 @@ pub const State = struct {
         };
         self.dropVerify();
         self.n = 0;
+        self.resetThink();
         self.owner = 0;
         self.main_lazy = false;
         self.bound_fresh = false;
@@ -1652,6 +1709,8 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
     if (has_hash) {
         for (ids[0..pos]) |t| st.hist.appendAssumeCapacity(compressFn(compress_id_ctx, t));
     }
+    st.resetThink();
+    st.updateThinkSpan(0, ids[0..pos]);
     st.n = pos;
 }
 
@@ -2554,4 +2613,44 @@ test "C2: Ring.remapHostBytes preserves bit-exact live window rows across window
             try testing.expectEqual(@as(u64, @intCast(p + 1)), got);
         }
     }
+}
+
+test "dsv41 store: State think_events tracks <think> and </think> transitions, speculative rollback, and ring compaction" {
+    var st: State = .{ .gpa = testing.allocator, .layers = &.{} };
+    try testing.expect(!st.inThink());
+    try testing.expect(!st.inThinkAt(0));
+
+    // Prompt ending in <think> (128821) at pos 3 opens thinking for decode pos >= 4.
+    st.updateThinkSpan(0, &.{ 10, 20, 128804, think_start_id });
+    try testing.expect(st.inThink());
+    try testing.expect(!st.inThinkAt(3));
+    try testing.expect(st.inThinkAt(4));
+
+    // Speculative verify draft includes </think> (128822) at pos 6, then DSpark rejects back to pos 5!
+    st.updateThinkSpan(4, &.{ 500, 501, think_end_id, 700 });
+    try testing.expect(!st.inThink());
+    try testing.expect(st.inThinkAt(6));
+    try testing.expect(!st.inThinkAt(7));
+
+    st.truncateThink(5);
+    try testing.expect(st.inThink());
+    try testing.expect(st.inThinkAt(5));
+
+    // Committed </think> at pos 8 closes thinking cleanly.
+    st.updateThinkSpan(5, &.{ 501, 502, 503, think_end_id, 800 });
+    try testing.expect(!st.inThink());
+    try testing.expect(st.inThinkAt(8));
+    try testing.expect(!st.inThinkAt(9));
+
+    // Overflow compaction (> max_think_events transitions) retains latest state without bounds error.
+    st.resetThink();
+    try testing.expect(!st.inThink());
+    var p: usize = 0;
+    for (0..(max_think_events + 5)) |i| {
+        const tok: u32 = if (i % 2 == 0) think_start_id else think_end_id;
+        st.updateThinkSpan(p, &.{tok});
+        p += 1;
+    }
+    try testing.expectEqual(@as(u8, max_think_events), st.think_events_len);
+    try testing.expect(st.inThink());
 }

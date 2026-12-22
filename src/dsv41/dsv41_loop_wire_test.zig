@@ -4650,3 +4650,37 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         try testing.expectEqualSlices(f32, stock_loop_draft_logits, dr.logits);
     }
 }
+
+test "dsv41 loop wire: classifyLoopCdForPasses masks off post-</think> rows when phase_gate is enabled" {
+    const gpa = testing.allocator;
+    var req_think: dsv41_forward.Request = .{ .state = .{ .gpa = gpa, .layers = &.{} } };
+    var req_post: dsv41_forward.Request = .{ .state = .{ .gpa = gpa, .layers = &.{} } };
+    req_think.state.?.updateThinkSpan(0, &.{ 10, dsv41_store.think_start_id, 42 });
+    req_post.state.?.updateThinkSpan(0, &.{ 10, dsv41_store.think_start_id, 42, dsv41_store.think_end_id, 99 });
+
+    const ids_a = [_]u32{ 101, 102 };
+    const ids_b = [_]u32{ 201, 202 };
+    const segs = [_]dsv41_forward.Seg{
+        .{ .request = &req_think, .ids = &ids_a, .loop_cd = true },
+        .{ .request = &req_post, .ids = &ids_b, .loop_cd = true },
+    };
+    var sh_a = try dsv41_weights.Shared.init(gpa, 1);
+    defer sh_a.deinit(gpa);
+    var sh_b = try dsv41_weights.Shared.init(gpa, 1);
+    defer sh_b.deinit(gpa);
+    var ps = [_]dsv41_model.Pass{
+        .{ .st = &req_think.state.?, .ids = &ids_a, .p0 = 3, .span = 2048, .rows = &.{}, .x = dsv41_scope.none, .cpre = dsv41_scope.none, .sh = sh_a },
+        .{ .st = &req_post.state.?, .ids = &ids_b, .p0 = 5, .span = 2048, .rows = &.{}, .x = dsv41_scope.none, .cpre = dsv41_scope.none, .sh = sh_b },
+    };
+
+    const m_ungated = dsv41_forward.classifyLoopCdForPasses(&ps, &segs, 0.20, false);
+    try testing.expect(m_ungated.any and m_ungated.all);
+
+    const m_mixed = dsv41_forward.classifyLoopCdForPasses(&ps, &segs, 0.20, true);
+    try testing.expect(m_mixed.any and !m_mixed.all);
+    try testing.expectEqual(@as(u32, 0b0011), m_mixed.mask32);
+
+    req_think.state.?.updateThinkSpan(3, &.{dsv41_store.think_end_id});
+    const m_post = dsv41_forward.classifyLoopCdForPasses(&ps, &segs, 0.20, true);
+    try testing.expect(!m_post.any and !m_post.all and m_post.mask32 == 0);
+}

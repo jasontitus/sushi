@@ -49,6 +49,15 @@ pub const default_cd_ref: loop_spec.CdRef = .prev;
 pub const baked_subdir = loop_spec.baked_subdir;
 /// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0)` active; unset, `0`, or `1` = disabled).
 pub const early_exit_cos_env = "SUSHI_LOOP_EXIT_COS";
+/// Opt-in env var for live `<think>` Phase-Gating (`SUSHI_LOOP_PHASE_GATE=1` drops post-`</think>` tokens to stock `FAST_T1`).
+pub const phase_gate_env = "SUSHI_LOOP_PHASE_GATE";
+/// Opt-in env var for the L35 5,125-param Per-Token Adaptive Halting Head threshold (`(0.0, 1.0)` active; `0` = off).
+pub const halt_tau_env = "SUSHI_LOOP_HALT_TAU";
+/// Opt-in env var allowing `halt_head.safetensors` to also evaluate after `q = 0` (`FAST_T1` exit on settled tokens at `T >= 2`).
+pub const halt_at_p0_env = "SUSHI_LOOP_HALT_AT_P0";
+/// Opt-in env var keeping LoopCD against `prev_pass_x` when `halt_head.safetensors` exits at `q >= 1`.
+pub const halt_keep_cd_env = "SUSHI_LOOP_HALT_KEEP_CD";
+pub const halt_head_filename = "halt_head.safetensors";
 /// Maximum row count eligible for unanimous token-level early exit (matches `loop_ops.joined_rows_cap`).
 pub const early_exit_max_rows: usize = 32;
 
@@ -136,6 +145,7 @@ const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = "coda/adapter_config.json", .local_path = "coda/adapter_config.json" },
     .{ .remote_path = folded_filename, .local_path = folded_filename, .optional = true },
     .{ .remote_path = folded_dspark_filename, .local_path = folded_dspark_filename, .optional = true },
+    .{ .remote_path = halt_head_filename, .local_path = halt_head_filename, .optional = true },
 };
 
 pub const official_1017_repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash";
@@ -361,6 +371,7 @@ pub const Error = error{
     LoopAdapterScale,
     LoopAdapterLayers,
     LoopCheckpointMismatch,
+    LoopHaltHeadMalformed,
     OutOfMemory,
 };
 
@@ -381,6 +392,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.LoopAdapterScale => "an adapter's alpha / rank is not loop.json lora_scale",
         error.LoopAdapterLayers => "the core adapter names a layer outside the core, or the coda adapter one inside it or before it",
         error.LoopCheckpointMismatch => "the official 1017 loop adapter is incompatible with this checkpoint (e.g. DeepSeek-V4.1-Flash-1214)",
+        error.LoopHaltHeadMalformed => "halt_head.safetensors is malformed or its stream_w/w_halt/b_halt shapes do not match loop.json",
         error.OutOfMemory => "out of memory reading the loop export",
         else => lora.describe(err),
     };
@@ -452,20 +464,39 @@ pub const Entry = struct {
     }
 };
 
+/// Optional L35 Per-Token Adaptive Halting Head (`halt_head.safetensors`, 5,125 params: `stream_w [hc]`, `w_halt [dim]`, `b_halt [1]`).
+pub const HaltHead = struct {
+    stream_w: []f32,
+    w_halt: []f32,
+    b_halt: f32,
+
+    pub fn deinit(self: *HaltHead, gpa: std.mem.Allocator) void {
+        gpa.free(self.stream_w);
+        gpa.free(self.w_halt);
+        self.* = undefined;
+    }
+
+    pub fn residentBytes(self: HaltHead) u64 {
+        return (@as(u64, self.stream_w.len) + self.w_halt.len) * @sizeOf(f32);
+    }
+};
+
 /// A whole loaded loop export: checked `Meta`, parsed `entry.safetensors` entries for passes `1..passes-1`,
-/// and the optional `core/` and `coda/` LoRA adapters.
+/// optional `core/` and `coda/` LoRA adapters, and optional `halt_head.safetensors`.
 pub const Loaded = struct {
     gpa: std.mem.Allocator,
     meta: Meta,
     entries: []Entry,
     core: ?lora.Adapter = null,
     coda: ?lora.Adapter = null,
+    halt_head: ?HaltHead = null,
 
     pub fn deinit(self: *Loaded) void {
         for (self.entries) |e| for ([_][]f32{ e.gs, e.gm, e.a, e.b }) |t| self.gpa.free(t);
         self.gpa.free(self.entries);
         if (self.core) |*c| c.deinit();
         if (self.coda) |*c| c.deinit();
+        if (self.halt_head) |*hh| hh.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -520,12 +551,13 @@ pub const Loaded = struct {
         return bundle.finishDigestU64(&h);
     }
 
-    /// Total F32 resident device weight bytes across all entry tensors plus `core/` and `coda/` adapters.
+    /// Total F32 resident device weight bytes across all entry tensors plus `core/`, `coda/`, and optional `halt_head`.
     pub fn residentBytes(self: *const Loaded) u64 {
         var total: u64 = 0;
         for (self.entries) |e| total += e.residentBytes();
         if (self.core) |*c| total += c.residentBytes();
         if (self.coda) |*c| total += c.residentBytes();
+        if (self.halt_head) |hh| total += hh.residentBytes();
         return total;
     }
 };
@@ -538,7 +570,7 @@ fn safetensorsF32ResidentBytes(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.D
     };
 }
 
-/// Fast header-only estimate of F32 resident GPU weight bytes across `entry.safetensors`, `core/`, and `coda/`
+/// Fast header-only estimate of F32 resident GPU weight bytes across `entry.safetensors`, `core/`, `coda/`, and optional `halt_head.safetensors`
 /// for pre-load budget solving and Stage-1 cold-load billing (`< 1 ms`, skips reading tensor bodies).
 pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, mt: Meta) Error!u64 {
     var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
@@ -546,6 +578,9 @@ pub fn estimateResidentBytesFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path
     var total = try safetensorsF32ResidentBytes(gpa, io, d, "entry.safetensors");
     if (mt.has_core) total +|= try safetensorsF32ResidentBytes(gpa, io, d, "core/adapter.safetensors");
     if (mt.has_coda) total +|= try safetensorsF32ResidentBytes(gpa, io, d, "coda/adapter.safetensors");
+    if (d.statFile(io, halt_head_filename, .{})) |_| {
+        total +|= (@as(u64, mt.hc) + mt.dim) * @sizeOf(f32);
+    } else |_| {}
     return total;
 }
 
@@ -567,6 +602,30 @@ pub fn estimateSharedGuBytes(dim: u32, moe_inter: u32, layers: u32, has_stq_trun
 
 const max_folded_hdr_bytes: u64 = 16 << 20;
 const envFlagOn = bundle.envFlagOn;
+
+/// True when `SUSHI_LOOP_PHASE_GATE=1` drops post-`</think>` generation to stock `FAST_T1`.
+pub fn phaseGateEnabled() bool {
+    return envFlagOn(phase_gate_env);
+}
+
+/// True when `SUSHI_LOOP_HALT_AT_P0=1` allows `halt_head.safetensors` to also exit after `q = 0` (`T >= 2`).
+pub fn haltAtP0Enabled() bool {
+    return envFlagOn(halt_at_p0_env);
+}
+
+/// True when `SUSHI_LOOP_HALT_KEEP_CD=1` preserves LoopCD against `prev_pass_x` on `halt_head` early exit (`q >= 1`).
+pub fn haltKeepCdEnabled() bool {
+    return envFlagOn(halt_keep_cd_env);
+}
+
+/// Resolves `SUSHI_LOOP_HALT_TAU` (`(0.0, 1.0)` active; `0` when unset, `0`, `1`, or invalid).
+pub fn resolveHaltTau() f32 {
+    const raw = std.c.getenv(halt_tau_env) orelse return 0.0;
+    return switch (parseEarlyExitCos(std.mem.span(raw))) {
+        .active => |v| v,
+        .off, .invalid => 0.0,
+    };
+}
 
 /// True when `SUSHI_LOOP_LIVE` requests live LoRA (bypassing any `folded_trunk.safetensors`).
 pub fn liveOverrideOn() bool {
@@ -1081,7 +1140,10 @@ pub fn estimateResidentBytesForLoad(
         if (probeFoldedTrunk(gpa, io, dir_path, pack_dir, mt, geom)) |fp| {
             var d = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.LoopMissing;
             defer d.close(io);
-            const entry_bytes = try safetensorsF32ResidentBytes(gpa, io, d, "entry.safetensors");
+            var entry_bytes = try safetensorsF32ResidentBytes(gpa, io, d, "entry.safetensors");
+            if (d.statFile(io, halt_head_filename, .{})) |_| {
+                entry_bytes +|= (@as(u64, mt.hc) + mt.dim) * @sizeOf(f32);
+            } else |_| {}
             return .{ .resident_bytes = entry_bytes +| fp.resident_bytes, .folded_rate_n = fp.rate_n };
         }
     }
@@ -1528,7 +1590,63 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, geom: lora
         s[2].* = try lora.load(gpa, io, path, geom);
     };
     try checkAdapters(&ex);
+    ex.halt_head = try loadHaltHeadIfPresent(gpa, io, d, mt);
     return ex;
+}
+
+fn readHalt1DF32(gpa: std.mem.Allocator, h: std.json.ObjectMap, data: []const u8, key: []const u8, exp_len: usize) Error![]f32 {
+    const t = h.get(key) orelse return error.LoopHaltHeadMalformed;
+    if (t != .object) return error.LoopHaltHeadMalformed;
+    const th = bundle.parseTensorHeader(t, data.len) catch return error.LoopHaltHeadMalformed;
+    const ok_shape = (th.ndim == 1 and th.shape[0] == exp_len) or
+        (th.ndim == 2 and ((th.shape[0] == 1 and th.shape[1] == exp_len) or (th.shape[0] == exp_len and th.shape[1] == 1)));
+    if (!ok_shape or th.start > th.end or th.end > data.len) return error.LoopHaltHeadMalformed;
+    const bytes = data[th.start..th.end];
+    const out = try gpa.alloc(f32, exp_len);
+    errdefer gpa.free(out);
+    if (std.mem.eql(u8, th.dtype, "F32")) {
+        if (bytes.len != exp_len * 4) return error.LoopHaltHeadMalformed;
+        for (out, 0..) |*dst, i| {
+            const f: f32 = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+            if (!std.math.isFinite(f)) return error.LoopHaltHeadMalformed;
+            dst.* = f;
+        }
+        return out;
+    }
+    if (std.mem.eql(u8, th.dtype, "BF16")) {
+        if (bytes.len != exp_len * 2) return error.LoopHaltHeadMalformed;
+        for (out, 0..) |*dst, i| {
+            const w16 = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+            const f: f32 = @bitCast(@as(u32, w16) << 16);
+            if (!std.math.isFinite(f)) return error.LoopHaltHeadMalformed;
+            dst.* = f;
+        }
+        return out;
+    }
+    return error.LoopHaltHeadMalformed;
+}
+
+pub fn loadHaltHeadIfPresent(gpa: std.mem.Allocator, io: std.Io, d: std.Io.Dir, mt: Meta) Error!?HaltHead {
+    const payload = d.readFileAlloc(io, halt_head_filename, gpa, .limited(4 * max_json_bytes)) catch |e| return switch (e) {
+        error.FileNotFound => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.LoopHaltHeadMalformed,
+    };
+    defer gpa.free(payload);
+    var st_hdr = bundle.parseSafetensorsHeaderMemory(gpa, payload, max_json_bytes) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.LoopHaltHeadMalformed,
+    };
+    defer st_hdr.deinit();
+    const h = st_hdr.object();
+    const data = payload[st_hdr.data_start..];
+    const sw = try readHalt1DF32(gpa, h, data, "stream_w", mt.hc);
+    errdefer gpa.free(sw);
+    const wh = try readHalt1DF32(gpa, h, data, "w_halt", mt.dim);
+    errdefer gpa.free(wh);
+    const bh = try readHalt1DF32(gpa, h, data, "b_halt", 1);
+    defer gpa.free(bh);
+    return .{ .stream_w = sw, .w_halt = wh, .b_halt = bh[0] };
 }
 
 /// The adapters' scale is loop.json's, the core adapter's layers lie in the core and the coda's after it.
@@ -3031,4 +3149,117 @@ test "dsv41 loop: 1017 official adapter guard matches 1214 constant, refuses non
     try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = bad_shard });
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, true));
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, false));
+}
+
+test "dsv41 loop: phaseGateEnabled, haltAtP0Enabled, haltKeepCdEnabled, and resolveHaltTau parse env flags" {
+    const vars = [_][*:0]const u8{ phase_gate_env, halt_at_p0_env, halt_keep_cd_env, halt_tau_env };
+    for (vars) |v| _ = unsetenv(v);
+    defer for (vars) |v| {
+        _ = unsetenv(v);
+    };
+
+    try testing.expect(!phaseGateEnabled());
+    try testing.expect(!haltAtP0Enabled());
+    try testing.expect(!haltKeepCdEnabled());
+    try testing.expectEqual(@as(f32, 0.0), resolveHaltTau());
+
+    try testing.expectEqual(@as(c_int, 0), setenv(phase_gate_env, "1", 1));
+    try testing.expectEqual(@as(c_int, 0), setenv(halt_at_p0_env, "true", 1));
+    try testing.expectEqual(@as(c_int, 0), setenv(halt_keep_cd_env, "1", 1));
+    try testing.expectEqual(@as(c_int, 0), setenv(halt_tau_env, "0.50", 1));
+    try testing.expect(phaseGateEnabled());
+    try testing.expect(haltAtP0Enabled());
+    try testing.expect(haltKeepCdEnabled());
+    try testing.expectApproxEqAbs(@as(f32, 0.50), resolveHaltTau(), 1e-6);
+
+    for ([_][*:0]const u8{ "0", "1", "1.0", "-0.1", "nan", "bogus" }) |bad_tau| {
+        try testing.expectEqual(@as(c_int, 0), setenv(halt_tau_env, bad_tau, 1));
+        try testing.expectEqual(@as(f32, 0.0), resolveHaltTau());
+    }
+}
+
+test "dsv41 loop: loadHaltHeadIfPresent parses BF16 and F32 halt_head.safetensors and rejects malformed shapes or NaN" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const mt: Meta = .{
+        .core_start = 24,
+        .core_end = 36,
+        .passes = 3,
+        .entry_rank = 64,
+        .dim = 8,
+        .hc = 4,
+        .lora_scale = 2.0,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0),
+        .has_core = true,
+        .has_coda = true,
+    };
+
+    // 1. Missing halt_head.safetensors returns null cleanly.
+    try testing.expect((try loadHaltHeadIfPresent(a, io, tmp.dir, mt)) == null);
+
+    // 2. Valid BF16 halt_head.safetensors (stream_w [4], w_halt [8], b_halt [1] -> 13 * 2 = 26 bytes).
+    {
+        const hdr =
+            "{\"b_halt\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}," ++
+            "\"stream_w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[2,10]}," ++
+            "\"w_halt\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[10,26]}}";
+        var buf = try a.alloc(u8, 8 + hdr.len + 26);
+        defer a.free(buf);
+        std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+        @memcpy(buf[8 .. 8 + hdr.len], hdr);
+        const body = buf[8 + hdr.len ..];
+        const vals = [_]f32{
+            0.125, // b_halt
+            0.25, 0.25, 0.25, 0.25, // stream_w
+            -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, -2.0, // w_halt
+        };
+        for (vals, 0..) |v, i| {
+            const u: u32 = @bitCast(v);
+            std.mem.writeInt(u16, body[i * 2 ..][0..2], @intCast(u >> 16), .little);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = halt_head_filename, .data = buf });
+
+        var hh = (try loadHaltHeadIfPresent(a, io, tmp.dir, mt)) orelse return error.TestUnexpectedResult;
+        defer hh.deinit(a);
+        try testing.expectApproxEqAbs(@as(f32, 0.125), hh.b_halt, 1e-6);
+        try testing.expectEqualSlices(f32, &.{ 0.25, 0.25, 0.25, 0.25 }, hh.stream_w);
+        try testing.expectEqualSlices(f32, &.{ -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, -2.0 }, hh.w_halt);
+        try testing.expectEqual(@as(u64, (4 + 8) * @sizeOf(f32)), hh.residentBytes());
+
+        // Corrupt one BF16 word to NaN (0x7FC0) -> must reject with LoopHaltHeadMalformed!
+        std.mem.writeInt(u16, body[10..12], 0x7FC0, .little);
+        try tmp.dir.writeFile(io, .{ .sub_path = halt_head_filename, .data = buf });
+        try expectError(error.LoopHaltHeadMalformed, loadHaltHeadIfPresent(a, io, tmp.dir, mt));
+    }
+
+    // 3. Valid F32 2D-squeezed shapes ([1, 4] and [8, 1]) parse, while mismatched w_halt dim rejects.
+    {
+        const hdr_f32 =
+            "{\"b_halt\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}," ++
+            "\"stream_w\":{\"dtype\":\"F32\",\"shape\":[1,4],\"data_offsets\":[4,20]}," ++
+            "\"w_halt\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[20,52]}}";
+        var buf = try a.alloc(u8, 8 + hdr_f32.len + 52);
+        defer a.free(buf);
+        std.mem.writeInt(u64, buf[0..8], hdr_f32.len, .little);
+        @memcpy(buf[8 .. 8 + hdr_f32.len], hdr_f32);
+        const body = buf[8 + hdr_f32.len ..];
+        for (0..13) |i| {
+            const f: f32 = @as(f32, @floatFromInt(i)) * 0.1;
+            std.mem.writeInt(u32, body[i * 4 ..][0..4], @bitCast(f), .little);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = halt_head_filename, .data = buf });
+        var hh = (try loadHaltHeadIfPresent(a, io, tmp.dir, mt)) orelse return error.TestUnexpectedResult;
+        defer hh.deinit(a);
+        try testing.expectApproxEqAbs(@as(f32, 0.0), hh.b_halt, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.2), hh.w_halt[7], 1e-6);
+
+        var mt_wrong = mt;
+        mt_wrong.dim = 16;
+        try expectError(error.LoopHaltHeadMalformed, loadHaltHeadIfPresent(a, io, tmp.dir, mt_wrong));
+    }
 }

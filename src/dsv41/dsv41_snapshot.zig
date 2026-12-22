@@ -327,6 +327,8 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
         for (st.ds) |*ring| @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
     }
     st.n = n;
+    st.resetThink();
+    st.updateThinkSpan(0, ids[0..n]);
     st.tp_sync_needed = true;
     if (m.hash != null) {
         try st.hist.ensureTotalCapacity(m.gpa, n);
@@ -677,6 +679,7 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
         if (m.onEngine()) try ring.writeAll(src, s) else try store_mod.shareBuf(&ring.buf, src, .ring);
     }
     st.n = n;
+    st.truncateThink(n);
     st.main_lazy = false;
     st.tp_sync_needed = true;
     if (m.hash != null) st.hist.shrinkRetainingCapacity(n);

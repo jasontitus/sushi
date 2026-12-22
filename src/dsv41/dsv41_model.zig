@@ -184,6 +184,19 @@ pub const Loop = struct {
     /// Telemetry counters for eligible decode steps and early-exited steps.
     early_exit_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     early_exit_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Live `<think>` Phase-Gating (`SUSHI_LOOP_PHASE_GATE=1`): loops only inside `<think>...</think>`, dropping post-`</think>` tokens to stock `FAST_T1`.
+    phase_gate: bool = false,
+    phase_gate_fast_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    phase_gate_loop_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Optional L35 5,125-param Per-Token Adaptive Halting Head (`halt_head.safetensors`, `SUSHI_LOOP_HALT_TAU`).
+    halt_tau: f32 = 0,
+    halt_at_p0: bool = false,
+    halt_keep_cd: bool = false,
+    halt_stream_w: A = none,
+    halt_w: A = none,
+    halt_b: f32 = 0,
+    halt_head_exited_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    halt_head_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Internal opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context (default).
     ring_window: u32 = 0,
     /// Conditional Cooler owners for saving `q = 0`'s post-core `Selection` across `q >= 1` when
@@ -202,6 +215,12 @@ pub const Loop = struct {
         return !tp.on() and self.depth >= 3 and std.math.isFinite(self.early_exit_cos) and self.early_exit_cos > 0.0;
     }
 
+    pub fn haltHeadActive(self: *const Loop) bool {
+        return !tp.on() and self.halt_stream_w.ctx != null and self.halt_w.ctx != null and
+            std.math.isFinite(self.halt_tau) and self.halt_tau > 0.0 and
+            (self.depth >= 3 or (self.halt_at_p0 and self.depth >= 2));
+    }
+
     pub fn earlyExitSummary(self: *const Loop) EarlyExitSummary {
         const exited = self.early_exit_steps.load(.monotonic);
         const eligible = self.early_exit_eligible_steps.load(.monotonic);
@@ -212,6 +231,10 @@ pub const Loop = struct {
     pub fn resetEarlyExitStats(self: *Loop) void {
         self.early_exit_steps.store(0, .monotonic);
         self.early_exit_eligible_steps.store(0, .monotonic);
+        self.phase_gate_fast_steps.store(0, .monotonic);
+        self.phase_gate_loop_steps.store(0, .monotonic);
+        self.halt_head_exited_steps.store(0, .monotonic);
+        self.halt_head_eligible_steps.store(0, .monotonic);
     }
 
     pub fn needsCodaSelection(self: *const Loop, c: *const Config) bool {
@@ -428,6 +451,8 @@ pub const Model = struct {
     /// `--loop`: current core pass index `q` while `runLayers` / `runLayersRows` runs the core (0 outside core).
     /// Read by calibration taps (`dsv41_loop_fold`) to filter adapted visits (`q >= 1` or `coda`).
     loop_pass: usize = 0,
+    /// `--loop` Phase-Gate / `q=0` halt flag: true while `FAST_T1` runs stock coda `L36..39` so `bindTrailingCoda` stays stock.
+    loop_fast_t1: bool = false,
     /// Test hook: records every logical visit index executed by `passLayer`.
     visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
 
@@ -985,6 +1010,7 @@ pub const Model = struct {
         self.gpa.destroy(lp);
         self.loop = null;
         self.loop_pass = 0;
+        self.loop_fast_t1 = false;
     }
 
     pub fn idsInput(self: *Model, ids: []const i32) !A {
@@ -2938,6 +2964,9 @@ pub fn attachLoopWithFolded(
         }
     }
 
+    var halt_stream_w: A = none;
+    var halt_w: A = none;
+    var halt_b: f32 = 0;
     {
         const host = mlx.engine.enter(s);
         defer host.end();
@@ -2945,6 +2974,11 @@ pub fn attachLoopWithFolded(
         defer wide.end();
 
         if (adapters_active) {
+            if (ex.halt_head) |hh| {
+                halt_stream_w = try ownHostF32(m, hh.stream_w, &.{ 1, ci(mt.hc), 1 }, &resident_bytes);
+                halt_w = try ownHostF32(m, hh.w_halt, &.{ci(mt.dim)}, &resident_bytes);
+                halt_b = hh.b_halt;
+            }
             const D: c_int = ci(mt.dim);
             const gs_tmp = try m.gpa.alloc(f32, @as(usize, mt.hc) * mt.dim);
             defer m.gpa.free(gs_tmp);
@@ -3089,8 +3123,30 @@ pub fn attachLoopWithFolded(
         ),
         .resident_bytes = resident_bytes,
         .early_exit_cos = early_exit_cos,
+        .phase_gate = !mt.control and depth > 1 and loop_mod.phaseGateEnabled(),
+        .halt_tau = if (halt_stream_w.ctx != null and !tp.on()) loop_mod.resolveHaltTau() else 0.0,
+        .halt_at_p0 = loop_mod.haltAtP0Enabled(),
+        .halt_keep_cd = loop_mod.haltKeepCdEnabled(),
+        .halt_stream_w = halt_stream_w,
+        .halt_w = halt_w,
+        .halt_b = halt_b,
         .ring_window = loop_mod.ringWindow(),
     };
+    if (lp.phase_gate) {
+        log.info("[dsv41] loop: SUSHI_LOOP_PHASE_GATE=1 active (T={d} inside <think>..</think>, stock FAST_T1 post-</think>)\n", .{depth});
+    }
+    if (lp.haltHeadActive()) {
+        log.info("[dsv41] loop: L35 halting head active (halt_head.safetensors, SUSHI_LOOP_HALT_TAU={d:.4}, depth={d}, at_p0={}, keep_cd={})\n", .{
+            lp.halt_tau,
+            depth,
+            lp.halt_at_p0,
+            lp.halt_keep_cd,
+        });
+    } else if (ex.halt_head != null) {
+        log.info("[dsv41] loop: halt_head.safetensors loaded (set SUSHI_LOOP_HALT_TAU in (0,1) with depth >= {d} to activate)\n", .{
+            @as(usize, if (lp.halt_at_p0) 2 else 3),
+        });
+    }
     if (lp.ring_window > 0) {
         log.info("[dsv41] loop: SUSHI_LOOP_RING_WINDOW={d} active for extra passes q >= 1 (swa={d}, q=0 full context)\n", .{
             lp.ring_window,
@@ -3216,7 +3272,7 @@ pub const TrailingCodaGuard = struct {
 /// after `runLayers`/`runLayersRows` has returned and restored stock weights.
 pub fn bindTrailingCoda(m: *Model, li: usize) TrailingCodaGuard {
     const lp = m.loop orelse return .{ .m = m, .li = li };
-    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control)) return .{ .m = m, .li = li };
+    if (m.loop_fast_t1 or li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control)) return .{ .m = m, .li = li };
     const j = li - lp.meta.core_end;
     if (j < lp.coda_folded.len) if (lp.coda_folded[j]) |*sl| {
         if (m.layers[li].folded_active) return .{ .m = m, .li = li };
@@ -3360,6 +3416,91 @@ pub fn convergedRows(cur: A, prev: A, threshold: f32, s: S) !bool {
         if (!std.math.isFinite(cos) or cos < thr) return false;
     }
     return true;
+}
+
+/// Evaluates the L35 5,125-parameter Halting Head (`halt_head.safetensors`) on `cur` (`[L, hc, dim]`):
+/// `h = sum_c stream_w[c] * float32(cur[:, c, :])`, `logit = (h @ w_halt) / rms(h) + b_halt`, `p_halt = sigmoid(logit)`.
+/// Returns true iff every row `r in 0..L` has finite `p_halt >= lp.halt_tau`. D97 `.dry` probes record via `plan_api.choose`.
+pub fn haltedRows(lp: *const Loop, cur: A, s: S) !bool {
+    if (!lp.haltHeadActive()) return false;
+    const L = dim(cur, 0);
+    if (L == 0 or L > loop_mod.early_exit_max_rows) return false;
+    if (mlx.mlx_array_ndim(cur) != 3) return false;
+
+    var x_cast = none;
+    defer w_mod.freeHandle(&x_cast);
+    const xf: A = if (mlx.mlx_array_dtype(cur) == .float32) cur else blk: {
+        x_cast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&x_cast, cur, .float32, s));
+        break :blk x_cast;
+    };
+
+    var h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h);
+    {
+        var weighted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(weighted);
+        try mlx.check(mlx.mlx_multiply(&weighted, xf, lp.halt_stream_w, s));
+        try mlx.check(mlx.mlx_sum_axis(&h, weighted, 1, false, s));
+    }
+
+    var dot_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dot_s);
+    try mlx.check(mlx.mlx_matmul(&dot_s, h, lp.halt_w, s));
+
+    var ms_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ms_s);
+    {
+        var sq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sq);
+        try mlx.check(mlx.mlx_multiply(&sq, h, h, s));
+        try mlx.check(mlx.mlx_mean_axis(&ms_s, sq, 1, false, s));
+    }
+
+    try evalAll(&.{ dot_s, ms_s });
+    if (plan_api.session.mode == .dry) return plan_api.choose(@src(), bool, false);
+
+    const dots = (mlx.mlx_array_data_float32(dot_s) orelse return error.HostRead)[0..L];
+    const mss = (mlx.mlx_array_data_float32(ms_s) orelse return error.HostRead)[0..L];
+    const tau: f64 = @floatCast(lp.halt_tau);
+    const b_f64: f64 = @floatCast(lp.halt_b);
+    for (0..L) |r| {
+        const d = dots[r];
+        const m2 = mss[r];
+        if (!std.math.isFinite(d) or !std.math.isFinite(m2) or m2 < 0.0) return false;
+        const rms = @sqrt(@as(f64, m2) + 1e-6);
+        if (!std.math.isFinite(rms) or rms <= 0.0) return false;
+        const logit = (@as(f64, d) / rms) + b_f64;
+        const p_halt: f64 = if (logit >= 0.0)
+            1.0 / (1.0 + @exp(-logit))
+        else blk: {
+            const ez = @exp(logit);
+            break :blk ez / (1.0 + ez);
+        };
+        if (!std.math.isFinite(p_halt) or p_halt < tau) return false;
+    }
+    return true;
+}
+
+pub fn recordHaltHeadStep(lp: *Loop, exited: bool) void {
+    if (plan_api.recording()) return;
+    const elig = lp.halt_head_eligible_steps.fetchAdd(1, .monotonic) + 1;
+    const ex = if (exited) lp.halt_head_exited_steps.fetchAdd(1, .monotonic) + 1 else lp.halt_head_exited_steps.load(.monotonic);
+    if (elig % 256 == 0) {
+        const rate = (@as(f64, @floatFromInt(ex)) * 100.0) / @as(f64, @floatFromInt(elig));
+        log.info("[dsv41] loop halt-head: {d}/{d} steps halted early ({d:.1}%, tau={d:.4})\n", .{ ex, elig, rate, lp.halt_tau });
+    }
+}
+
+pub fn recordPhaseGateStep(lp: *Loop, fast_t1: bool) void {
+    if (plan_api.recording()) return;
+    const fast = if (fast_t1) lp.phase_gate_fast_steps.fetchAdd(1, .monotonic) + 1 else lp.phase_gate_fast_steps.load(.monotonic);
+    const looped = if (!fast_t1) lp.phase_gate_loop_steps.fetchAdd(1, .monotonic) + 1 else lp.phase_gate_loop_steps.load(.monotonic);
+    const tot = fast + looped;
+    if (tot % 512 == 0) {
+        const pct = (@as(f64, @floatFromInt(fast)) * 100.0) / @as(f64, @floatFromInt(tot));
+        log.info("[dsv41] loop phase-gate: fast_t1={d} loop={d} steps ({d:.1}% fast_t1)\n", .{ fast, looped, pct });
+    }
 }
 
 /// Records one eligible decode step for early-exit telemetry and logs periodic summaries.
@@ -4058,6 +4199,9 @@ fn landPend(m: *const Model, mb: *Micro, pend: *?Flight, active: ?@import("../ab
 /// Runs backbone layers `[from, to)` for single-request `p`, inserting the Cooler-native loop core
 /// (`entryApply`, `swapPassRings`, core/coda LoRAs, and `loopCdHidden`) when `m.loop != null`.
 pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
+    const in_think_before = p.st.inThinkAt(p.p0);
+    p.st.updateThinkSpan(p.p0, p.ids);
+    const in_think_after = p.st.inThink();
     const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
     const lp = lp_active orelse {
         var start = from;
@@ -4080,12 +4224,35 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         restoreLoopStock(m, lp);
         p.loop_q = 0;
         m.loop_pass = 0;
+        m.loop_fast_t1 = false;
     }
 
     restoreLoopStock(m, lp);
     p.loop_q = 0;
     m.loop_pass = 0;
+    m.loop_fast_t1 = false;
+
+    const phase_gate_eligible = lp.phase_gate and !lp.meta.control and lp.depth > 1;
+    const want_fast_t1 = phase_gate_eligible and (!in_think_after and (p.st.verify == null or !in_think_before));
+    const fast_t1 = if (plan_api.session.mode == .dry)
+        (phase_gate_eligible and plan_api.choose(@src(), bool, false))
+    else
+        want_fast_t1;
+    if (phase_gate_eligible) recordPhaseGateStep(lp, fast_t1);
+
     for (from..cs) |li| try passLayer(m, p, li);
+
+    const s_state = stateStream(m);
+    if (fast_t1) {
+        m.loop_fast_t1 = true;
+        bindCorePass(m, lp, 0);
+        for (cs..ce) |li| try passLayer(m, p, li);
+        _ = try settleLast(m, p);
+        try syncSkippedPassRings(p.st, lp, 0, p.p0, p.ids.len, s_state);
+        for (ce..to) |li| try passLayer(m, p, li);
+        _ = try settleLast(m, p);
+        return;
+    }
 
     var anchor_x = none;
     var anchor_pre = none;
@@ -4108,10 +4275,13 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
 
     const use_fixed = m.activePassFixed() != null and p.ids.len <= NARROW_ROWS;
     const pf_opt: ?*store_mod.PassFixed = if (use_fixed) m.pass_fixed else null;
-    const s_state = stateStream(m);
     const cd_at = lp.cdPass();
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
+    const halt_head_eligible = lp.haltHeadActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
+    const need_prev_pass_x = early_exit_eligible or (halt_head_eligible and lp.halt_keep_cd and cd_at != null and lp.cd_ref == .prev);
     var early_exited = false;
+    var halt_exited = false;
+    var halted_at_p0 = false;
     for (0..lp.depth) |q| {
         var pin_anchor: ?AnchorPin = null;
         if (q == 0 and lp.depth > 1) {
@@ -4161,6 +4331,24 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             try drainSpecRingTo(m, p, 1);
         }
         if (q == 0 and save_coda_sel) coda_sel = try Selection.takeFor(m, &p.sh, .coda);
+        if (halt_head_eligible and q + 1 < lp.depth and (q >= 1 or lp.halt_at_p0)) {
+            if (try haltedRows(lp, p.x, m.s)) {
+                try syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
+                if (q >= 1 and lp.halt_keep_cd and cd_at != null and lp.cd_ref == .prev and prev_pass_x.ctx != null) {
+                    w_mod.freeHandle(&cd_ref);
+                    if (use_fixed) {
+                        cd_ref = try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, prev_pass_x, m.pass_fixed.?.x_cap, s_state);
+                        w_mod.freeHandle(&prev_pass_x);
+                    } else {
+                        cd_ref = prev_pass_x;
+                        prev_pass_x = none;
+                    }
+                }
+                halt_exited = true;
+                halted_at_p0 = (q == 0);
+                break;
+            }
+        }
         if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
             if (try convergedRows(p.x, prev_pass_x, lp.early_exit_cos, m.s)) {
                 try syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
@@ -4185,7 +4373,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             else
                 w_mod.handle(p.x);
         };
-        if (early_exit_eligible) {
+        if (need_prev_pass_x) {
             w_mod.freeHandle(&prev_pass_x);
             if (q + 2 < lp.depth) {
                 prev_pass_x = if (use_fixed)
@@ -4196,6 +4384,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         }
     }
     if (early_exit_eligible) recordEarlyExitStep(lp, early_exited);
+    if (halt_head_eligible) recordHaltHeadStep(lp, halt_exited);
 
     if (coda_sel) |*sl| {
         try sl.put(m, &p.sh);
@@ -4219,6 +4408,13 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
 
     p.loop_q = 0;
     m.loop_pass = 0;
+    if (halted_at_p0) {
+        m.loop_fast_t1 = true;
+        restoreLoopStock(m, lp);
+        for (ce..to) |li| try passLayer(m, p, li);
+        _ = try settleLast(m, p);
+        return;
+    }
     bindCodaPass(m, lp);
     for (ce..to) |li| try passLayer(m, p, li);
     // Drain older coda entries while coda weights are still bound, leaving at most the final layer for head overlap.

@@ -89,6 +89,10 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_LOOP_LIVE` | `src/dsv41/dsv41_loop.zig`, `src/qwen4/qwen4_loop.zig` | `1` bypasses folded loop weights (`folded_trunk.safetensors`, and `folded_dspark.safetensors` on DSv4.1) to run live LoRA | load |
 | `SUSHI_LOOP_DSPARK_OFF` | `src/dsv41/dsv41_loop.zig` | `1` disables `folded_dspark.safetensors` on DeepSeek-V4.1 while keeping folded trunk weights | load |
 | `SUSHI_LOOP_EXIT_COS` | `src/dsv41/dsv41_loop.zig` | Float in `(0.0, 1.0)` enables token-level adaptive loop early exit (up to 32 rows); unset/`0`/`1` disables | load |
+| `SUSHI_LOOP_PHASE_GATE` | `src/dsv41/dsv41_loop.zig`, `src/dsv41/dsv41_model.zig`, `src/dsv41/dsv41_forward.zig` | `1` enables `<think>`-only Phase-Gating on DeepSeek-V4.1 (`T >= 2` inside `<think>..</think>`, stock `FAST_T1` + synced extra rings + `LoopCD` off post-`</think>`) | load |
+| `SUSHI_LOOP_HALT_TAU` | `src/dsv41/dsv41_loop.zig`, `src/dsv41/dsv41_model.zig` | Float in `(0.0, 1.0)` enables the optional L35 `halt_head.safetensors` (`5,125`-param) Per-Token Adaptive Halting Head (up to 32 rows); unset/`0`/`1` disables | load |
+| `SUSHI_LOOP_HALT_AT_P0` | `src/dsv41/dsv41_loop.zig`, `src/dsv41/dsv41_model.zig` | `1` allows `halt_head.safetensors` to also halt after pass `q = 0` (`FAST_T1` stock coda exit on settled tokens at `T >= 2`) | load |
+| `SUSHI_LOOP_HALT_KEEP_CD` | `src/dsv41/dsv41_loop.zig`, `src/dsv41/dsv41_model.zig`, `src/dsv41/dsv41_forward.zig` | `1` preserves `LoopCD-Hidden` against `prev_pass_x` when `halt_head.safetensors` exits early at `q >= 1` | load |
 | `SUSHI_LOOP_RING_WINDOW` | `src/dsv41/dsv41_loop.zig`, `src/model.zig` | `<N>` caps the KV window for extra loop passes (`q >= 1`); `0`/unset keeps full-context behavior (hashed into TP config digest) | load |
 
 ### Per-architecture serving levers

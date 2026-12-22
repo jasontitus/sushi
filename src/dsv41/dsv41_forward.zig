@@ -648,10 +648,42 @@ pub fn applyLoopCdRows(
     return sc.out(try sc.concat(chunks[0..ci_idx], 0));
 }
 
+pub fn classifyLoopCdForPasses(ps: []const Pass, segs: []const Seg, omega: f32, phase_gate: bool) CdBatchMask {
+    if (omega == 0 or ps.len != segs.len) return classifyLoopCd(segs, omega);
+    if (!phase_gate) return classifyLoopCd(segs, omega);
+    var any = false;
+    var all = true;
+    var mask32: u32 = 0;
+    var row_idx: usize = 0;
+    for (segs, ps) |sg, *p| {
+        if (sg.ids.len == 0) continue;
+        const active_cd = sg.loop_cd and p.st.inThink();
+        if (active_cd) {
+            any = true;
+            for (0..sg.ids.len) |_| {
+                if (row_idx < 32) mask32 |= @as(u32, 1) << @intCast(row_idx);
+                row_idx += 1;
+            }
+        } else {
+            all = false;
+            row_idx += sg.ids.len;
+        }
+    }
+    if (!any) all = false;
+    return .{ .any = any, .all = all, .mask32 = mask32 };
+}
+
 /// Runs all backbone layers for a joined multi-request pass, executing the Cooler-native loop core
 /// (`entryApply`, per-pass `swapPassRings`, core/coda LoRAs, and per-row masked `loopCdHidden`) when `m.loop != null`.
 pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows, total_rows: usize, first_layer: usize) !void {
     try joined.setBosSegments(m.gpa, m.s, &m.cfg, segs);
+    var all_post_think = true;
+    for (ps) |*p| {
+        const before = p.st.inThinkAt(p.p0);
+        p.st.updateThinkSpan(p.p0, p.ids);
+        const after = p.st.inThink();
+        if (after or (p.st.verify != null and before)) all_post_think = false;
+    }
     const lp_active = if (m.loop) |lp| (if (lp.depth > 1 or lp.meta.control) lp else null) else null;
     const lp = lp_active orelse {
         for (first_layer..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
@@ -664,14 +696,36 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
         dsv41_model.restoreLoopStock(m, lp);
         rows.loop_q = 0;
         m.loop_pass = 0;
+        m.loop_fast_t1 = false;
     }
 
     dsv41_model.restoreLoopStock(m, lp);
     rows.loop_q = 0;
     m.loop_pass = 0;
+    m.loop_fast_t1 = false;
+
+    const phase_gate_eligible = lp.phase_gate and !lp.meta.control and lp.depth > 1;
+    const fast_t1 = if (plan_api.session.mode == .dry)
+        (phase_gate_eligible and plan_api.choose(@src(), bool, false))
+    else
+        (phase_gate_eligible and all_post_think);
+    if (phase_gate_eligible) dsv41_model.recordPhaseGateStep(lp, fast_t1);
+
     for (first_layer..cs) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
 
-    const cd_mask = classifyLoopCd(segs, lp.cd_omega);
+    const s_state = dsv41_model.stateStream(m);
+    if (fast_t1) {
+        m.loop_fast_t1 = true;
+        dsv41_model.bindCorePass(m, lp, 0);
+        for (cs..ce) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        _ = try settleLastRows(m, ps, joined, rows, total_rows);
+        for (ps) |*p| try dsv41_model.syncSkippedPassRings(p.st, lp, 0, p.p0, p.ids.len, s_state);
+        for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        _ = try settleLastRows(m, ps, joined, rows, total_rows);
+        return;
+    }
+
+    const cd_mask = classifyLoopCdForPasses(ps, segs, lp.cd_omega, lp.phase_gate);
     const cd_at: ?usize = if (cd_mask.any) loop_mod.cdRefPass(lp.cd_omega, lp.cd_ref, lp.depth) else null;
 
     var anchor_x = none;
@@ -695,9 +749,12 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
 
     const use_fixed = total_rows <= JOINED_NARROW_ROWS and m.activePassFixed() != null;
     const pf_opt: ?*store_mod.PassFixed = if (use_fixed) m.pass_fixed else null;
-    const s_state = dsv41_model.stateStream(m);
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and total_rows >= 1 and total_rows <= loop_mod.early_exit_max_rows;
+    const halt_head_eligible = lp.haltHeadActive() and !tp.on() and total_rows >= 1 and total_rows <= loop_mod.early_exit_max_rows;
+    const need_prev_pass_x = early_exit_eligible or (halt_head_eligible and lp.halt_keep_cd and cd_at != null and lp.cd_ref == .prev);
     var early_exited = false;
+    var halt_exited = false;
+    var halted_at_p0 = false;
 
     for (0..lp.depth) |q| {
         var pin_anchor: ?JoinedAnchorPin = null;
@@ -768,6 +825,24 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
                 coda_sels_n += 1;
             }
         }
+        if (halt_head_eligible and q + 1 < lp.depth and (q >= 1 or lp.halt_at_p0)) {
+            if (try dsv41_model.haltedRows(lp, rows.x, m.s)) {
+                for (ps) |*p| try dsv41_model.syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
+                if (q >= 1 and lp.halt_keep_cd and cd_at != null and lp.cd_ref == .prev and prev_pass_x.ctx != null) {
+                    w_mod.freeHandle(&cd_ref);
+                    if (use_fixed) {
+                        cd_ref = try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, prev_pass_x, m.pass_fixed.?.x_cap, s_state);
+                        w_mod.freeHandle(&prev_pass_x);
+                    } else {
+                        cd_ref = prev_pass_x;
+                        prev_pass_x = none;
+                    }
+                }
+                halt_exited = true;
+                halted_at_p0 = (q == 0);
+                break;
+            }
+        }
         if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
             if (try dsv41_model.convergedRows(rows.x, prev_pass_x, lp.early_exit_cos, m.s)) {
                 for (ps) |*p| try dsv41_model.syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
@@ -792,7 +867,7 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
             else
                 w_mod.handle(rows.x);
         };
-        if (early_exit_eligible) {
+        if (need_prev_pass_x) {
             w_mod.freeHandle(&prev_pass_x);
             if (q + 2 < lp.depth) {
                 prev_pass_x = if (use_fixed)
@@ -803,6 +878,7 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
         }
     }
     if (early_exit_eligible) dsv41_model.recordEarlyExitStep(lp, early_exited);
+    if (halt_head_eligible) dsv41_model.recordHaltHeadStep(lp, halt_exited);
 
     if (coda_sels_n > 0) {
         for (ps, coda_sels[0..coda_sels_n]) |*p, *sl| {
@@ -833,6 +909,13 @@ pub fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, 
 
     rows.loop_q = 0;
     m.loop_pass = 0;
+    if (halted_at_p0) {
+        m.loop_fast_t1 = true;
+        dsv41_model.restoreLoopStock(m, lp);
+        for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
+        _ = try settleLastRows(m, ps, joined, rows, total_rows);
+        return;
+    }
     dsv41_model.bindCodaPass(m, lp);
     for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows, total_rows);
     // Drain older coda entries while coda weights remain bound, leaving at most the final layer for head overlap.
